@@ -18,13 +18,19 @@ import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import androidx.core.app.NotificationCompat;
 
-public class ShakeService extends Service implements SensorEventListener {
+public class ShakeService extends Service
+        implements SensorEventListener, SharedPreferences.OnSharedPreferenceChangeListener {
 
     private static final String CHANNEL_ID = "pl_shake";
     private static final int NOTIF_ID = 1001;
+
+    private static volatile boolean running = false;
+
+    public static boolean isRunning() { return running; }
 
     private SensorManager sm;
     private Sensor accel;
@@ -34,6 +40,9 @@ public class ShakeService extends Service implements SensorEventListener {
     private ComponentName admin;
 
     private volatile boolean screenOn = true;
+    private volatile float threshold = 1.20f;
+    private boolean sensorRegistered = false;
+    private boolean firstSample = true;
     private long lastTriggerMs = 0;
 
     // фильтр гравитации
@@ -45,19 +54,37 @@ public class ShakeService extends Service implements SensorEventListener {
         @Override public void onReceive(Context context, Intent intent) {
             if (intent == null || intent.getAction() == null) return;
             String a = intent.getAction();
-            if (Intent.ACTION_SCREEN_OFF.equals(a)) screenOn = false;
-            if (Intent.ACTION_SCREEN_ON.equals(a)) screenOn = true;
+            if (Intent.ACTION_SCREEN_OFF.equals(a)) {
+                screenOn = false;
+                // экран погашен — датчик не нужен, экономим батарею
+                stopSensor();
+            } else if (Intent.ACTION_SCREEN_ON.equals(a)) {
+                screenOn = true;
+                startSensor();
+            }
         }
     };
 
     @Override public void onCreate() {
         super.onCreate();
+        running = true;
 
         prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        threshold = prefs.getFloat(MainActivity.KEY_THRESHOLD, 1.20f);
+        prefs.registerOnSharedPreferenceChangeListener(this);
         prefs.edit().putBoolean(MainActivity.KEY_RUNNING, true).apply();
+
+        if (Build.VERSION.SDK_INT >= 26) {
+            Notification n = buildNotification();
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            else startForeground(NOTIF_ID, n);
+        }
 
         dpm = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
         admin = new ComponentName(this, MyDeviceAdminReceiver.class);
+
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        screenOn = pm == null || pm.isInteractive();
 
         IntentFilter f = new IntentFilter();
         f.addAction(Intent.ACTION_SCREEN_ON);
@@ -68,14 +95,23 @@ public class ShakeService extends Service implements SensorEventListener {
         sm = (SensorManager) getSystemService(SENSOR_SERVICE);
         if (sm != null) {
             accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
-            if (accel != null) sm.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME);
+            if (screenOn) startSensor();
         }
+    }
 
-        if (Build.VERSION.SDK_INT >= 26) {
-            Notification n = buildNotification();
-            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            else startForeground(NOTIF_ID, n);
-        }
+    private void startSensor() {
+        if (sensorRegistered || sm == null || accel == null) return;
+        gravity[0] = 0f;
+        gravity[1] = 0f;
+        gravity[2] = 0f;
+        firstSample = true;
+        sensorRegistered = sm.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME);
+    }
+
+    private void stopSensor() {
+        if (!sensorRegistered || sm == null) return;
+        sm.unregisterListener(this);
+        sensorRegistered = false;
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -84,17 +120,36 @@ public class ShakeService extends Service implements SensorEventListener {
 
     @Override public void onDestroy() {
         super.onDestroy();
-        if (sm != null) sm.unregisterListener(this);
+        running = false;
+        stopSensor();
         try { unregisterReceiver(screenRx); } catch (Exception ignored) {}
-        prefs.edit().putBoolean(MainActivity.KEY_RUNNING, false).apply();
+        if (prefs != null) {
+            prefs.unregisterOnSharedPreferenceChangeListener(this);
+            prefs.edit().putBoolean(MainActivity.KEY_RUNNING, false).apply();
+        }
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public void onSharedPreferenceChanged(SharedPreferences sharedPreferences, String key) {
+        if (MainActivity.KEY_THRESHOLD.equals(key)) {
+            threshold = sharedPreferences.getFloat(MainActivity.KEY_THRESHOLD, 1.20f);
+        }
+    }
 
     @Override public void onSensorChanged(SensorEvent e) {
         if (e == null || e.values == null || e.values.length < 3) return;
 
         float ax = e.values[0], ay = e.values[1], az = e.values[2];
+
+        // первый отсчёт после (пере)запуска датчика — инициализируем гравитацию
+        if (firstSample) {
+            firstSample = false;
+            gravity[0] = ax;
+            gravity[1] = ay;
+            gravity[2] = az;
+            return;
+        }
 
         gravity[0] = ALPHA * gravity[0] + (1f - ALPHA) * ax;
         gravity[1] = ALPHA * gravity[1] + (1f - ALPHA) * ay;
@@ -106,26 +161,24 @@ public class ShakeService extends Service implements SensorEventListener {
 
         float lin = (float) Math.sqrt(lx*lx + ly*ly + lz*lz);
         float shakeG = lin / SensorManager.GRAVITY_EARTH;
-        if (shakeG < DEADZONE_G) shakeG = 0f;
+        if (shakeG < DEADZONE_G) return;
+        if (shakeG < threshold) return;
 
-        float th = prefs.getFloat(MainActivity.KEY_THRESHOLD, 1.20f);
+        // экран погашен — НЕ блокируем
+        if (!screenOn) return;
 
         long now = System.currentTimeMillis();
-        if (shakeG >= th && (now - lastTriggerMs) > 1200) {
-            lastTriggerMs = now;
+        if ((now - lastTriggerMs) <= 1200) return;
+        lastTriggerMs = now;
 
-            // экран погашен — НЕ блокируем
-            if (!screenOn) return;
-
-            if (dpm != null && dpm.isAdminActive(admin)) {
-                dpm.lockNow();
-                return;
-            }
-
-            Intent i = new Intent(this, LockActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            startActivity(i);
+        if (dpm != null && dpm.isAdminActive(admin)) {
+            dpm.lockNow();
+            return;
         }
+
+        Intent i = new Intent(this, LockActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        startActivity(i);
     }
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
@@ -144,7 +197,7 @@ public class ShakeService extends Service implements SensorEventListener {
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_lock_lock)
-                .setContentTitle("PrivateLock running")
+                .setContentTitle("ShakeLock running")
                 .setContentText("Shake to lock (open app to change threshold)")
                 .setOngoing(true)
                 .build();

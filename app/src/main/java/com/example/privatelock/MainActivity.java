@@ -24,6 +24,8 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
+import java.util.Locale;
+
 public class MainActivity extends AppCompatActivity implements SensorEventListener {
 
     static final String PREFS = "pl_prefs";
@@ -50,12 +52,21 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     private static final float ALPHA = 0.85f;
     private static final float DEADZONE_G = 0.03f;
 
+    private boolean firstSample = true;
+    private float threshold = 1.20f;
+
     // сглаживание прогресса (чтоб не дёргалось)
     private float smoothP = 0f;
 
     // вибрация только при переходе вверх через порог
     private boolean wasAbove = false;
     private long lastVibeMs = 0;
+
+    // троттлинг отрисовки UI (не чаще ~20 раз в секунду)
+    private static final long RENDER_INTERVAL_MS = 50;
+    private long lastRenderMs = 0;
+    private int lastProgress = -1;
+    private int lastShakeCg = -1;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -82,14 +93,15 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         prog.setProgress(0);
         gNow.setText("Shake: 0.00 g");
 
-        float th = prefs.getFloat(KEY_THRESHOLD, 1.20f);
-        seek.setProgress(thToProgress(th));
-        renderThreshold(th);
+        threshold = prefs.getFloat(KEY_THRESHOLD, 1.20f);
+        seek.setProgress(thToProgress(threshold));
+        renderThreshold(threshold);
         renderRunning(prefs.getBoolean(KEY_RUNNING, false));
 
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
                 float t = progressToTh(progress);
+                threshold = t;
                 prefs.edit().putFloat(KEY_THRESHOLD, t).apply();
                 renderThreshold(t);
             }
@@ -122,21 +134,52 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                 return;
             }
 
-            Intent svc = new Intent(this, ShakeService.class);
-            if (Build.VERSION.SDK_INT >= 26) ContextCompat.startForegroundService(this, svc);
-            else startService(svc);
+            if (!startShakeService()) return;
 
             prefs.edit().putBoolean(KEY_RUNNING, true).apply();
             renderRunning(true);
         });
     }
 
+    private boolean startShakeService() {
+        try {
+            Intent svc = new Intent(this, ShakeService.class);
+            if (Build.VERSION.SDK_INT >= 26) ContextCompat.startForegroundService(this, svc);
+            else startService(svc);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        gravity[0] = 0f;
+        gravity[1] = 0f;
+        gravity[2] = 0f;
+        firstSample = true;
+        smoothP = 0f;
+        wasAbove = false;
+        lastRenderMs = 0;
+        lastProgress = -1;
+        lastShakeCg = -1;
+        bigState.setText("SHAKE MORE");
         if (sm != null && accel != null) {
             sm.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI);
         }
-        renderRunning(prefs.getBoolean(KEY_RUNNING, false));
+
+        // синхронизируем сохранённое состояние с реально работающим сервисом
+        boolean want = prefs.getBoolean(KEY_RUNNING, false);
+        if (want && !ShakeService.isRunning()) {
+            // процесс/сервис был убит (или не поднялся после загрузки) — запускаем заново
+            if (!startShakeService()) {
+                prefs.edit().putBoolean(KEY_RUNNING, false).apply();
+                want = false;
+            }
+        } else if (!want && ShakeService.isRunning()) {
+            stopService(new Intent(this, ShakeService.class));
+        }
+        renderRunning(want);
     }
 
     @Override protected void onPause() {
@@ -148,6 +191,16 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         if (e == null || e.values == null || e.values.length < 3) return;
 
         float ax = e.values[0], ay = e.values[1], az = e.values[2];
+
+        // первый отсчёт после onResume — берём текущее ускорение как гравитацию,
+        // чтобы не получить ложный всплеск
+        if (firstSample) {
+            firstSample = false;
+            gravity[0] = ax;
+            gravity[1] = ay;
+            gravity[2] = az;
+            return;
+        }
 
         // low-pass: гравитация
         gravity[0] = ALPHA * gravity[0] + (1f - ALPHA) * ax;
@@ -163,7 +216,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         float shakeG = lin / SensorManager.GRAVITY_EARTH;
         if (shakeG < DEADZONE_G) shakeG = 0f;
 
-        float th = prefs.getFloat(KEY_THRESHOLD, 1.20f);
+        float th = threshold;
 
         float p = shakeG / th;
         if (p < 0f) p = 0f;
@@ -172,17 +225,29 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         // сглаживаем
         smoothP = smoothP * 0.82f + p * 0.18f;
 
-        int pct = Math.round(smoothP * 100f);
-        prog.setProgress(pct);
-
-        gNow.setText(String.format("Shake: %.2f g", shakeG));
-
+        // переход через порог обрабатываем сразу (вибрация + надпись)
         boolean above = (shakeG >= th);
-        bigState.setText(above ? "WILL LOCK" : "SHAKE MORE");
+        if (above != wasAbove) {
+            if (above) vibOnce(25);
+            wasAbove = above;
+            bigState.setText(above ? "WILL LOCK" : "SHAKE MORE");
+        }
 
-        // короткая вибра только в приложении и только при пересечении порога вверх
-        if (!wasAbove && above) vibOnce(25);
-        wasAbove = above;
+        long now = System.currentTimeMillis();
+        if (now - lastRenderMs < RENDER_INTERVAL_MS) return;
+        lastRenderMs = now;
+
+        int pct = Math.round(smoothP * 100f);
+        if (pct != lastProgress) {
+            lastProgress = pct;
+            prog.setProgress(pct);
+        }
+
+        int shakeCg = Math.round(shakeG * 100f);
+        if (shakeCg != lastShakeCg) {
+            lastShakeCg = shakeCg;
+            gNow.setText(String.format(Locale.US, "Shake: %.2f g", shakeCg / 100f));
+        }
     }
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
@@ -207,7 +272,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     }
 
     private void renderThreshold(float t) {
-        thValue.setText(String.format("%.2f g", t));
+        thValue.setText(String.format(Locale.US, "%.2f g", t));
     }
 
     private void renderRunning(boolean running) {
